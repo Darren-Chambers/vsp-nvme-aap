@@ -10,7 +10,7 @@
 #   ns_size         size per namespace      (default 6GB)
 #   ns_prefix       volume name prefix      (default RHEL1-NVME-AAP)
 #
-# Array details:  vars/storage_arrays.yml
+# Array details:  vars/storage_arrays.yml (see README)
 # Array logins:   ansible_vault_vars/ansible_vault.yml (ansible-vault, AAP Vault credential)
 
 - name: Read the host NQN
