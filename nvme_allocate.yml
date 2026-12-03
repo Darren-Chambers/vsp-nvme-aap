@@ -64,6 +64,20 @@
         msg: "Cannot reach {{ array_serial }} REST API at {{ array.address }} - check address in vars/storage_arrays.yml"
       when: api_check is failed
 
+    - name: "Probe: list NVM subsystems on {{ array_serial }} (read-only)"
+      hitachivantara.vspone_block.vsp.hv_nvm_subsystems_facts:
+        connection_info: "{{ connection_info }}"
+      register: nvmss_facts
+      ignore_errors: true
+
+    - name: "Probe: is the host NQN registered on {{ array_serial }}?"
+      ansible.builtin.debug:
+        msg:
+          - "Host NQN found in array NVM subsystem data: {{ 'YES' if host_nqn in (nvmss_facts | to_json) else 'NO' }}"
+          - "Configured subsystem name in vars: {{ array.nvm_subsystem_name }}"
+          - "Raw facts (for building automatic discovery):"
+          - "{{ nvmss_facts | dict2items | rejectattr('key', 'in', ['invocation']) | items2dict }}"
+
     - name: Create DRS volumes on {{ array_serial }}
       hitachivantara.vspone_block.vsp.hv_ldev:
         connection_info: "{{ connection_info }}"

@@ -235,6 +235,8 @@ data cleared on delete):
 
 - The job addresses the NVM subsystem by **name**; the collection rejects
   subsystem ID 0 as "not provided".
+- Sizes are binary: `10GB` creates a 10 GiB volume (shown as 10.74 GB by
+  `nvme list`).
 - Volumes are created as DRS (compression + deduplication). Thin Image
   snapshots of DRS volumes require Thin Image Advanced.
 - Never commit `vars/storage_arrays.yml` or
