@@ -36,22 +36,35 @@
   vars:
     tgt: "{{ target_host | default('rhel1') }}"
     host_nqn: "{{ hostvars[tgt].host_nqn }}"
-    serial: "{{ storage_array.split(' ')[0] }}"
-    array: "{{ storage_arrays[serial] }}"
+    array_serial: "{{ storage_array.split(' ')[0] }}"
+    array: "{{ storage_arrays[array_serial] }}"
     connection_info:
       address: "{{ array.address }}"
-      username: "{{ vault_array_credentials[serial].username }}"
-      password: "{{ vault_array_credentials[serial].password }}"
+      username: "{{ vault_array_credentials[array_serial].username }}"
+      password: "{{ vault_array_credentials[array_serial].password }}"
   tasks:
     - name: Check the array is set up for NVMe
       ansible.builtin.assert:
         that:
-          - serial in storage_arrays
-          - array.nvm_subsystem_id is not none
-        fail_msg: "{{ serial }} ({{ array.site | default('unknown') }}) has no NVM subsystem configured in vars/storage_arrays.yml"
+          - array_serial in storage_arrays
+          - array.nvm_subsystem_name | default('') | length > 0
+        fail_msg: "{{ array_serial }} ({{ array.site | default('unknown') }}) has no NVM subsystem configured in vars/storage_arrays.yml"
         quiet: true
 
-    - name: Create DRS volumes on {{ serial }}
+    - name: Check the {{ array_serial }} REST API is reachable (10s)
+      ansible.builtin.uri:
+        url: "https://{{ array.address }}/ConfigurationManager/configuration/version"
+        validate_certs: false
+        timeout: 10
+      register: api_check
+      ignore_errors: true
+
+    - name: Stop if the array cannot be reached
+      ansible.builtin.fail:
+        msg: "Cannot reach {{ array_serial }} REST API at {{ array.address }} - check address in vars/storage_arrays.yml"
+      when: api_check is failed
+
+    - name: Create DRS volumes on {{ array_serial }}
       hitachivantara.vspone_block.vsp.hv_ldev:
         connection_info: "{{ connection_info }}"
         state: present
@@ -75,20 +88,20 @@
       loop_control:
         label: "{{ item.volume.ldev_id_hex }}"
 
-    - name: Add namespaces to NVM subsystem {{ array.nvm_subsystem_id }}
+    - name: Add namespaces to NVM subsystem {{ array.nvm_subsystem_name }}
       hitachivantara.vspone_block.vsp.hv_nvm_subsystems:
         connection_info: "{{ connection_info }}"
         state: present
         spec:
-          id: "{{ array.nvm_subsystem_id | int }}"
+          name: "{{ array.nvm_subsystem_name }}"
           state: add_namespace
           namespaces: "{{ ns_list }}"
 
     - name: Store summary for the host play
       ansible.builtin.set_fact:
         alloc_summary:
-          - "Array      : {{ serial }} · {{ array.model }} · {{ array.site }}"
-          - "Subsystem  : {{ array.nvm_subsystem_id }} on {{ array.nvme_ports | join(', ') }}"
+          - "Array      : {{ array_serial }} · {{ array.model }} · {{ array.site }}"
+          - "Subsystem  : {{ array.nvm_subsystem_name }} (ID {{ array.nvm_subsystem_id }}) on {{ array.nvme_ports | join(', ') }}"
           - "Host       : {{ tgt }} ({{ host_nqn }})"
           - "Volumes    : {{ ldevs.results | map(attribute='volume.ldev_id_hex') | join(', ') }}"
           - "Size each  : {{ ns_size | default('6GB') }} (compression + dedupe)"

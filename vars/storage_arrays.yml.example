@@ -11,7 +11,9 @@
 # The survey "Storage array" choice must start with the serial,
 # e.g. "111111 · B28 · Site-A".
 #
-# nvm_subsystem_id: existing NVM subsystem holding the host NQN (null = no NVMe)
+# nvm_subsystem_id:   existing NVM subsystem holding the host NQN (null = no NVMe)
+# nvm_subsystem_name: its name (the job uses the name; ID 0 is rejected by the module)
+#   raidcom get nvm_subsystem -nvm_subsystem_id <id> -s <serial> -I0
 # pool_id:          DP pool for new NVMe volumes
 #   raidcom get ldev -ldev_id <existing ldev> -s <serial> -I0 | grep B_POOLID
 # =======================================================
@@ -22,6 +24,7 @@ storage_arrays:
     site: Site-A
     address: "your-array-1-address"
     nvm_subsystem_id: 0
+    nvm_subsystem_name: "your-subsystem-name"
     nvme_ports: [CL1-A, CL2-A]
     pool_id: 0
   "222222":
@@ -29,5 +32,6 @@ storage_arrays:
     site: Site-B
     address: "your-array-2-address"
     nvm_subsystem_id: null
+    nvm_subsystem_name: ""
     nvme_ports: []
     pool_id: 0
