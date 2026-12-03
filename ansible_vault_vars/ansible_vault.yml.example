@@ -1,0 +1,27 @@
+# =======================================================
+# Vault — ansible_vault_vars/ansible_vault.yml
+# =======================================================
+# Contains the array logins for the NVMe allocation project.
+#
+# To create:
+#   cp ansible_vault_vars/ansible_vault.yml.example ansible_vault_vars/ansible_vault.yml
+#   Edit with your credentials, then encrypt:
+#   ansible-vault encrypt ansible_vault_vars/ansible_vault.yml
+#
+# To edit an encrypted vault:
+#   ansible-vault edit ansible_vault_vars/ansible_vault.yml
+#
+# This file must not be committed to version control.
+# =======================================================
+
+# -------------------------------------------------------
+# Storage array credentials, keyed by serial
+# (serials must match vars/storage_arrays.yml)
+# -------------------------------------------------------
+vault_array_credentials:
+  "111111":
+    username: "your-array-user"
+    password: "your-array-password"
+  "222222":
+    username: "your-array-user"
+    password: "your-array-password"

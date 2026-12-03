@@ -1,0 +1,33 @@
+# =======================================================
+# Storage arrays — vars/storage_arrays.yml.example
+# =======================================================
+# Template for vars/storage_arrays.yml (array details, no secrets).
+# Logins live in ansible_vault_vars/ansible_vault.yml.
+#
+# To get started:
+#   cp vars/storage_arrays.yml.example vars/storage_arrays.yml
+#   Edit vars/storage_arrays.yml with your site values
+#
+# The survey "Storage array" choice must start with the serial,
+# e.g. "111111 · B28 · Site-A".
+#
+# nvm_subsystem_id: existing NVM subsystem holding the host NQN (null = no NVMe)
+# pool_id:          DP pool for new NVMe volumes
+#   raidcom get ldev -ldev_id <existing ldev> -s <serial> -I0 | grep B_POOLID
+# =======================================================
+
+storage_arrays:
+  "111111":
+    model: B28
+    site: Site-A
+    address: "your-array-1-address"
+    nvm_subsystem_id: 0
+    nvme_ports: [CL1-A, CL2-A]
+    pool_id: 0
+  "222222":
+    model: B28
+    site: Site-B
+    address: "your-array-2-address"
+    nvm_subsystem_id: null
+    nvme_ports: []
+    pool_id: 0

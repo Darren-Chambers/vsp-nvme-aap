@@ -1,0 +1,118 @@
+---
+# nvme_allocate.yml - allocate NVMe/FC namespaces from VSP One Block to a RHEL host
+#
+# Adds new namespaces to an EXISTING NVM subsystem that already holds the host NQN.
+#
+# Survey variables:
+#   storage_array   dropdown, e.g. "111111 · B28 · Site-A" (serial first)
+#   target_host     inventory host          (default rhel1)
+#   ns_count        namespaces to create    (default 1)
+#   ns_size         size per namespace      (default 6GB)
+#   ns_prefix       volume name prefix      (default RHEL1-NVME-AAP)
+#
+# Array details:  vars/storage_arrays.yml
+# Array logins:   ansible_vault_vars/ansible_vault.yml (ansible-vault, AAP Vault credential)
+
+- name: Read the host NQN
+  hosts: "{{ target_host | default('rhel1') }}"
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Read /etc/nvme/hostnqn
+      ansible.builtin.slurp:
+        src: /etc/nvme/hostnqn
+      register: nqn_raw
+
+    - name: Store host NQN
+      ansible.builtin.set_fact:
+        host_nqn: "{{ nqn_raw.content | b64decode | trim }}"
+
+- name: Create volumes and add them as namespaces
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - "./vars/storage_arrays.yml"
+    - "./ansible_vault_vars/ansible_vault.yml"
+  vars:
+    tgt: "{{ target_host | default('rhel1') }}"
+    host_nqn: "{{ hostvars[tgt].host_nqn }}"
+    serial: "{{ storage_array.split(' ')[0] }}"
+    array: "{{ storage_arrays[serial] }}"
+    connection_info:
+      address: "{{ array.address }}"
+      username: "{{ vault_array_credentials[serial].username }}"
+      password: "{{ vault_array_credentials[serial].password }}"
+  tasks:
+    - name: Check the array is set up for NVMe
+      ansible.builtin.assert:
+        that:
+          - serial in storage_arrays
+          - array.nvm_subsystem_id is not none
+        fail_msg: "{{ serial }} ({{ array.site | default('unknown') }}) has no NVM subsystem configured in vars/storage_arrays.yml"
+        quiet: true
+
+    - name: Create DRS volumes on {{ serial }}
+      hitachivantara.vspone_block.vsp.hv_ldev:
+        connection_info: "{{ connection_info }}"
+        state: present
+        spec:
+          pool_id: "{{ array.pool_id | int }}"
+          size: "{{ ns_size | default('6GB') }}"
+          name: "{{ ns_prefix | default('RHEL1-NVME-AAP') }}-{{ item }}"
+          capacity_saving: compression_deduplication
+          data_reduction_share: true
+      loop: "{{ range(1, (ns_count | default(1) | int) + 1) | list }}"
+      register: ldevs
+
+    - name: Build namespace list
+      ansible.builtin.set_fact:
+        ns_list: >-
+          {{ ns_list | default([]) + [{
+               'ldev_id': item.volume.ldev_id | string,
+               'nickname': (ns_prefix | default('RHEL1-NVME-AAP')) ~ '-' ~ item.item,
+               'paths': [host_nqn] }] }}
+      loop: "{{ ldevs.results }}"
+      loop_control:
+        label: "{{ item.volume.ldev_id_hex }}"
+
+    - name: Add namespaces to NVM subsystem {{ array.nvm_subsystem_id }}
+      hitachivantara.vspone_block.vsp.hv_nvm_subsystems:
+        connection_info: "{{ connection_info }}"
+        state: present
+        spec:
+          id: "{{ array.nvm_subsystem_id | int }}"
+          state: add_namespace
+          namespaces: "{{ ns_list }}"
+
+    - name: Store summary for the host play
+      ansible.builtin.set_fact:
+        alloc_summary:
+          - "Array      : {{ serial }} · {{ array.model }} · {{ array.site }}"
+          - "Subsystem  : {{ array.nvm_subsystem_id }} on {{ array.nvme_ports | join(', ') }}"
+          - "Host       : {{ tgt }} ({{ host_nqn }})"
+          - "Volumes    : {{ ldevs.results | map(attribute='volume.ldev_id_hex') | join(', ') }}"
+          - "Size each  : {{ ns_size | default('6GB') }} (compression + dedupe)"
+
+- name: Show the new namespaces on the host
+  hosts: "{{ target_host | default('rhel1') }}"
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Rescan namespaces on every NVMe controller
+      ansible.builtin.shell: |
+        for c in /dev/nvme[0-9]*; do
+          [[ $c =~ ^/dev/nvme[0-9]+$ ]] && nvme ns-rescan "$c"
+        done
+        sleep 5
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: List NVMe namespaces
+      ansible.builtin.command: nvme list
+      register: nslist
+      changed_when: false
+
+    - name: Allocation complete
+      ansible.builtin.debug:
+        msg: "{{ hostvars['localhost'].alloc_summary + ['', 'nvme list on ' ~ inventory_hostname ~ ':'] + nslist.stdout_lines }}"

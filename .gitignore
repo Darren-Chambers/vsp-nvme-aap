@@ -1,0 +1,6 @@
+*.retry
+__pycache__/
+
+# Local, populated copies of the .example files - never commit
+ansible_vault_vars/ansible_vault.yml
+vars/storage_arrays.yml
