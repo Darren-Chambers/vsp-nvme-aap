@@ -1,7 +1,8 @@
 ---
 # nvme_allocate.yml - allocate NVMe/FC namespaces from VSP One Block to a RHEL host
 #
-# Adds new namespaces to an EXISTING NVM subsystem that already holds the host NQN.
+# Adds new namespaces to the EXISTING NVM subsystem that holds the host NQN
+# (found automatically on the chosen array).
 #
 # Survey variables:
 #   storage_array   dropdown, e.g. "111111 · B28 · Site-A" (serial first)
@@ -9,6 +10,7 @@
 #   ns_count        namespaces to create    (default 1)
 #   ns_size         size per namespace      (default 6GB)
 #   ns_prefix       volume name prefix      (default RHEL1-NVME-AAP)
+#   create_nvm_subsystem  Yes/No: create an NVM subsystem if the host has none (default No)
 #
 # Array details:  vars/storage_arrays.yml (see README)
 # Array logins:   ansible_vault_vars/ansible_vault.yml (ansible-vault, AAP Vault credential)
@@ -23,9 +25,15 @@
         src: /etc/nvme/hostnqn
       register: nqn_raw
 
-    - name: Store host NQN
+    - name: Read the host short name
+      ansible.builtin.command: hostname -s
+      register: host_short_raw
+      changed_when: false
+
+    - name: Store host NQN and name
       ansible.builtin.set_fact:
         host_nqn: "{{ nqn_raw.content | b64decode | trim }}"
+        host_short: "{{ host_short_raw.stdout | trim }}"
 
 - name: Create volumes and add them as namespaces
   hosts: localhost
@@ -47,8 +55,7 @@
       ansible.builtin.assert:
         that:
           - array_serial in storage_arrays
-          - array.nvm_subsystem_name | default('') | length > 0
-        fail_msg: "{{ array_serial }} ({{ array.site | default('unknown') }}) has no NVM subsystem configured in vars/storage_arrays.yml"
+        fail_msg: "{{ array_serial }} is not defined in vars/storage_arrays.yml"
         quiet: true
 
     - name: Check the {{ array_serial }} REST API is reachable (10s)
@@ -64,19 +71,99 @@
         msg: "Cannot reach {{ array_serial }} REST API at {{ array.address }} - check address in vars/storage_arrays.yml"
       when: api_check is failed
 
-    - name: "Probe: list NVM subsystems on {{ array_serial }} (read-only)"
+    - name: Read NVM subsystems on {{ array_serial }}
       hitachivantara.vspone_block.vsp.hv_nvm_subsystems_facts:
         connection_info: "{{ connection_info }}"
       register: nvmss_facts
-      ignore_errors: true
 
-    - name: "Probe: is the host NQN registered on {{ array_serial }}?"
-      ansible.builtin.debug:
-        msg:
-          - "Host NQN found in array NVM subsystem data: {{ 'YES' if host_nqn in (nvmss_facts | to_json) else 'NO' }}"
-          - "Configured subsystem name in vars: {{ array.nvm_subsystem_name }}"
-          - "Raw facts (for building automatic discovery):"
-          - "{{ nvmss_facts | dict2items | rejectattr('key', 'in', ['invocation']) | items2dict }}"
+    - name: Find NVM subsystems holding the host NQN
+      ansible.builtin.set_fact:
+        nqn_matches: "{{ nqn_matches | default([]) + [item] }}"
+      loop: "{{ nvmss_facts.ansible_facts.nvm_subsystems }}"
+      loop_control:
+        label: "{{ item.nvm_subsystem_info.nvm_subsystem_name }}"
+      when: host_nqn in (item.host_nqn_info | map(attribute='host_nqn') | list)
+
+    - name: Narrow multiple matches to subsystems on the array's NVMe ports
+      ansible.builtin.set_fact:
+        port_matches: "{{ port_matches | default([]) + [item] }}"
+      loop: "{{ nqn_matches | default([]) }}"
+      loop_control:
+        label: "{{ item.nvm_subsystem_info.nvm_subsystem_name }}"
+      when:
+        - nqn_matches | default([]) | length > 1
+        - (item.port_info | map(attribute='port_id') | list) | intersect(array.nvme_ports | default([])) | length > 0
+
+    - name: Settle on the matching subsystems
+      ansible.builtin.set_fact:
+        nvmss_match: "{{ port_matches if (port_matches is defined) else (nqn_matches | default([])) }}"
+        create_wanted: "{{ (create_nvm_subsystem | default('No') | string | lower) in ['yes', 'true'] }}"
+
+    - name: Stop if the host has no NVM subsystem and creation was not requested
+      ansible.builtin.fail:
+        msg: >-
+          No NVM subsystem on {{ array_serial }} has host NQN {{ host_nqn }}.
+          Register the host on the array (e.g. create an FC-NVMe server in VSP 360),
+          or re-run with "Create NVM subsystem if missing" = Yes.
+      when:
+        - nvmss_match | length == 0
+        - not create_wanted
+
+    - name: Stop if the match is ambiguous
+      ansible.builtin.fail:
+        msg: >-
+          Host NQN {{ host_nqn }} is on more than one NVM subsystem on {{ array_serial }}:
+          {{ nvmss_match | map(attribute='nvm_subsystem_info.nvm_subsystem_name') | join(', ') }}.
+          Set nvme_ports for {{ array_serial }} in vars/storage_arrays.yml to pick one.
+      when: nvmss_match | length > 1
+
+    - name: Create an NVM subsystem for the host (opt-in)
+      when:
+        - nvmss_match | length == 0
+        - create_wanted
+      block:
+        - name: Check NVMe ports are configured for {{ array_serial }}
+          ansible.builtin.assert:
+            that:
+              - array.nvme_ports | default([]) | length > 0
+            fail_msg: "{{ array_serial }} has no nvme_ports in vars/storage_arrays.yml, so no NVM subsystem can be created"
+            quiet: true
+
+        - name: Choose a free subsystem ID and a name
+          ansible.builtin.set_fact:
+            new_nvmss_id: "{{ (nvmss_facts.ansible_facts.nvm_subsystems | map(attribute='nvm_subsystem_info.nvm_subsystem_id') | list | max | default(0) | int) + 1 }}"
+            new_nvmss_name: >-
+              {%- set base = (host_short | upper ~ '-NVME')[:27] -%}
+              {%- set taken = nvmss_facts.ansible_facts.nvm_subsystems | map(attribute='nvm_subsystem_info.nvm_subsystem_name') | list -%}
+              {{ base if base not in taken else base ~ '-' ~ ((nvmss_facts.ansible_facts.nvm_subsystems | map(attribute='nvm_subsystem_info.nvm_subsystem_id') | list | max | default(0) | int) + 1) }}
+
+        - name: Create NVM subsystem {{ new_nvmss_name }} on {{ array.nvme_ports | join(', ') }}
+          hitachivantara.vspone_block.vsp.hv_nvm_subsystems:
+            connection_info: "{{ connection_info }}"
+            state: present
+            spec:
+              id: "{{ new_nvmss_id | int }}"
+              name: "{{ new_nvmss_name }}"
+              host_mode: "{{ nvm_host_mode | default('LINUX') }}"
+              enable_namespace_security: true
+              port_ids: "{{ array.nvme_ports }}"
+              host_nqns:
+                - nqn: "{{ host_nqn }}"
+                  nickname: "{{ host_short }}"
+
+        - name: Use the new NVM subsystem
+          ansible.builtin.set_fact:
+            nvmss_name: "{{ new_nvmss_name }}"
+            nvmss_id: "{{ new_nvmss_id }}"
+            nvmss_ports: "{{ array.nvme_ports }}"
+            nvmss_created: true
+
+    - name: Use the existing NVM subsystem
+      when: nvmss_match | length == 1
+      ansible.builtin.set_fact:
+        nvmss_name: "{{ nvmss_match[0].nvm_subsystem_info.nvm_subsystem_name }}"
+        nvmss_id: "{{ nvmss_match[0].nvm_subsystem_info.nvm_subsystem_id }}"
+        nvmss_ports: "{{ nvmss_match[0].port_info | map(attribute='port_id') | list }}"
 
     - name: Create DRS volumes on {{ array_serial }}
       hitachivantara.vspone_block.vsp.hv_ldev:
@@ -102,12 +189,12 @@
       loop_control:
         label: "{{ item.volume.ldev_id_hex }}"
 
-    - name: Add namespaces to NVM subsystem {{ array.nvm_subsystem_name }}
+    - name: Add namespaces to NVM subsystem {{ nvmss_name }}
       hitachivantara.vspone_block.vsp.hv_nvm_subsystems:
         connection_info: "{{ connection_info }}"
         state: present
         spec:
-          name: "{{ array.nvm_subsystem_name }}"
+          name: "{{ nvmss_name }}"
           state: add_namespace
           namespaces: "{{ ns_list }}"
 
@@ -115,7 +202,7 @@
       ansible.builtin.set_fact:
         alloc_summary:
           - "Array      : {{ array_serial }} · {{ array.model }} · {{ array.site }}"
-          - "Subsystem  : {{ array.nvm_subsystem_name }} (ID {{ array.nvm_subsystem_id }}) on {{ array.nvme_ports | join(', ') }}"
+          - "Subsystem  : {{ nvmss_name }} (ID {{ nvmss_id }}) on {{ nvmss_ports | join(', ') }}{{ ' - CREATED by this job' if nvmss_created | default(false) else '' }}"
           - "Host       : {{ tgt }} ({{ host_nqn }})"
           - "Volumes    : {{ ldevs.results | map(attribute='volume.ldev_id_hex') | join(', ') }}"
           - "Size each  : {{ ns_size | default('6GB') }} (compression + dedupe)"

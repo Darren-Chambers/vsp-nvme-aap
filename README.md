@@ -37,8 +37,8 @@ to the host's NVM subsystem, rescans the host and shows the result.
    answers within 10 seconds.
 3. Creates the requested number of DRS volumes (compression + deduplication)
    in the array's pool.
-4. Adds them as namespaces to the existing NVM subsystem, with a
-   host-namespace path for the host NQN.
+4. Finds the NVM subsystem on the array that holds the host NQN, and adds
+   the volumes to it as namespaces with a host-namespace path for that NQN.
 5. Rescans NVMe on the host and prints a summary plus `nvme list`.
 
 New namespaces appear on the host automatically; no reboot or manual rescan
@@ -67,9 +67,11 @@ embedded GUI):
    and namespace security enabled, and register the host's NQN on it.
    The simplest way is to create an FC-NVMe server in VSP 360 and attach
    one volume to it; VSP 360 creates the subsystem for you.
-4. Note the subsystem's **ID** and **name**:
-
-        raidcom get nvm_subsystem -key opt -s <serial> -I<instance>
+   The job finds this subsystem automatically from the host NQN; you do
+   not need to record its ID or name. Alternatively, skip this step and
+   launch with **Create NVM subsystem if missing = Yes**: the job then
+   creates `<HOSTNAME>-NVME` on the array's `nvme_ports` (host mode Linux,
+   namespace security on). Zoning (step 2) is still required.
 
 > The host NQN registered on the array must match `/etc/nvme/hostnqn` on
 > the host exactly. A mismatch is the most common reason a host sees no
@@ -157,6 +159,7 @@ Because **Clean** and **Delete** are off, these files survive project syncs.
 | Number of namespaces | ns_count | Integer (1–16) | 1 |
 | Size per namespace | ns_size | Multiple choice | 6GB, 10GB, 20GB, 50GB |
 | Volume name prefix | ns_prefix | Text | e.g. HOST1-NVME-AAP (no trailing dash) |
+| Create NVM subsystem if missing | create_nvm_subsystem | Multiple choice | No, Yes (default **No**) |
 
 Enable the survey, then launch the template.
 
@@ -186,9 +189,7 @@ Copied from `vars/storage_arrays.yml.example`. Not committed to Git.
 | model | Shown in the job summary |
 | site | Shown in the job summary |
 | address | REST API management address of the array |
-| nvm_subsystem_id | Existing NVM subsystem ID (`null` if the array has no NVMe) |
-| nvm_subsystem_name | That subsystem's name (empty if no NVMe) |
-| nvme_ports | NVMe-mode ports, for the job summary |
+| nvme_ports | NVMe-mode ports (`[]` if none); picks between several matching subsystems and is used when creating one |
 | pool_id | DP pool for new volumes |
 
 Check the address before use:
@@ -212,7 +213,9 @@ Copied from `ansible_vault_vars/ansible_vault.yml.example`. Not committed to Git
 |---|---|
 | Job fails at *Read /etc/nvme/hostnqn* with `Permission denied` | Machine credential missing or wrong on the job template |
 | *Cannot reach … REST API* | Wrong `address` in `storage_arrays.yml`, or no route from the execution environment |
-| *has no NVM subsystem configured* | The chosen array has no `nvm_subsystem_name` set (expected for non-NVMe arrays) |
+| *No NVM subsystem on … has host NQN* | Host not registered on that array: register it in VSP 360, or launch with *Create NVM subsystem if missing = Yes* |
+| *on more than one NVM subsystem* | Set `nvme_ports` for the array so only one matching subsystem uses those ports |
+| *has no nvme_ports* | Creation requested on an array with `nvme_ports: []` |
 | Host shows no namespaces; `nvme discover` returns 0 records | Host NQN on the array does not match `/etc/nvme/hostnqn` |
 | No `NVME RPORT` lines in `/sys/class/scsi_host/host*/nvme_info` | Zoning: host WWPNs not zoned to the NVMe-mode ports |
 | Only one path per namespace | One fabric's zone missing or not enabled |
@@ -233,8 +236,9 @@ data cleared on delete):
 
 ## Notes
 
-- The job addresses the NVM subsystem by **name**; the collection rejects
-  subsystem ID 0 as "not provided".
+- The NVM subsystem is matched on the host NQN, not on ports: several
+  subsystems can share the same ports. The job then addresses it by name,
+  because the collection rejects subsystem ID 0 as "not provided".
 - Sizes are binary: `10GB` creates a 10 GiB volume (shown as 10.74 GB by
   `nvme list`).
 - Volumes are created as DRS (compression + deduplication). Thin Image
